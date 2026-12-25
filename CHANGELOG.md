@@ -6,3 +6,4 @@
 - Grok Build token and cost stats for today and the last 7 days
 - Recent Grok Build sessions with a copyable resume command
 - Menu bar command showing your weekly usage percentage
+- Root Search widget showing your weekly usage and your most used Grok products

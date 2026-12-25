@@ -17,27 +17,33 @@
     {
       "name": "usage",
       "title": "Grok Usage",
-      "subtitle": "Grok",
       "description": "Weekly credit usage by product, reset time, and recent Grok Build activity.",
       "mode": "view"
     },
     {
       "name": "menu-bar",
       "title": "Grok Usage Menu Bar",
-      "subtitle": "Grok",
       "description": "Keep your weekly Grok credit usage in the menu bar.",
       "mode": "menu-bar",
       "interval": "5m"
     }
   ],
+  "widgets": [
+    {
+      "name": "credits",
+      "title": "Grok Credits",
+      "description": "Weekly Grok credit usage, overall and for each product, in Root Search.",
+      "interval": "5m"
+    }
+  ],
   "dependencies": {
-    "@raycast/api": "^2.6.2",
-    "@raycast/utils": "^2.3.2"
+    "@raycast/api": "^2.18.1",
+    "@raycast/utils": "^2.3.3"
   },
   "devDependencies": {
     "@raycast/eslint-config": "^2.2.0",
-    "@types/node": "22.20.5",
-    "@types/react": "19.0.10",
+    "@types/node": "26.6.5",
+    "@types/react": "19.3.0",
     "eslint": "^10.12.0",
     "prettier": "^3.9.9",
     "typescript": "~6.0.3"

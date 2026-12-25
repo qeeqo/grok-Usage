@@ -36,12 +36,12 @@ export default function Command() {
   );
 
   return (
-    <List isLoading={credits.isLoading || activity.isLoading}>
+    <List isLoading={credits.isLoading || activity.isLoading} searchBarPlaceholder="Search usage and sessions">
       {usage ? (
         <List.Section title={`${usage.period} Credits`} subtitle={`Resets in ${formatTimeUntil(usage.resetsAt)}`}>
           <List.Item
             icon={progressIcon(usage.usedPercent)}
-            title="All Products"
+            title="All Grok"
             accessories={[{ date: usage.resetsAt, tooltip: "Resets" }, { tag: formatPercent(usage.usedPercent) }]}
             actions={actions}
           />

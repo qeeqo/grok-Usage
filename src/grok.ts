@@ -70,7 +70,8 @@ async function renewLogin() {
   const grok = GROK_BINARIES.find((path) => existsSync(path));
   if (!grok) throw new GrokError("Your Grok login expired. Run `grok` in a terminal to renew it.");
   try {
-    await promisify(execFile)(grok, ["models"], { timeout: 30_000 });
+    // Raycast kills a widget run after 30 seconds, so leave time for the usage request that follows.
+    await promisify(execFile)(grok, ["models"], { timeout: 20_000 });
   } catch {
     throw new GrokError("Your Grok login expired and couldn't be renewed. Run `grok login` in a terminal.");
   }
