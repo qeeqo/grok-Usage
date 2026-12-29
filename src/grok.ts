@@ -1,15 +1,21 @@
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
-import { promisify } from "node:util";
 
 const GROK_HOME = join(homedir(), ".grok");
 const SESSIONS_DIR = join(GROK_HOME, "sessions");
 // Undocumented endpoint the Grok CLI uses for its own usage screen, so it can change without notice.
 const BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
-const GROK_BINARIES = [join(homedir(), ".local/bin/grok"), "/opt/homebrew/bin/grok", "/usr/local/bin/grok"];
+const LOGIN_ISSUER = "https://auth.x.ai";
+const GROK_BINARIES = [
+  join(GROK_HOME, "bin/grok"),
+  join(homedir(), ".local/bin/grok"),
+  "/opt/homebrew/bin/grok",
+  "/usr/local/bin/grok",
+];
 const USD_TICKS_PER_DOLLAR = 1e10;
 const RECENT_SESSION_COUNT = 5;
 // Raycast stops a widget run after 30 seconds, so give up first and show why.
@@ -55,13 +61,14 @@ type SessionUsage = { updatedAt?: string; session?: UsageCounts; turns?: (UsageC
 const SIGN_IN_MESSAGE = "Sign in to the Grok CLI first: run `grok login` in a terminal.";
 
 async function readLogin(): Promise<{ token: string; expiresAt: number }> {
-  let accounts: Record<string, { key?: string; expires_at?: string }>;
+  let accounts: Record<string, { key?: string; expires_at?: string; oidc_issuer?: string }>;
   try {
     accounts = JSON.parse(await readFile(join(GROK_HOME, "auth.json"), "utf8"));
   } catch {
     throw new GrokError(SIGN_IN_MESSAGE);
   }
-  const account = Object.values(accounts).find((entry) => entry.key);
+  // auth.json can also hold company SSO logins and API keys, which must not be sent to this endpoint.
+  const account = Object.values(accounts).find((entry) => entry.key && entry.oidc_issuer === LOGIN_ISSUER);
   if (!account?.key) throw new GrokError(SIGN_IN_MESSAGE);
   return { token: account.key, expiresAt: Date.parse(account.expires_at ?? "") || Infinity };
 }
@@ -72,9 +79,12 @@ async function renewLogin(signal: AbortSignal) {
   const grok = GROK_BINARIES.find((path) => existsSync(path));
   if (!grok) throw new GrokError("Your Grok login expired. Run `grok` in a terminal to renew it.");
   try {
-    await promisify(execFile)(grok, ["models"], { signal });
+    // The signal only ends our wait: killing the CLI mid-renewal can lose its single-use refresh token.
+    const cli = spawn(grok, ["models"], { detached: true, stdio: "ignore" });
+    const [exitCode] = await once(cli, "exit", { signal });
+    if (exitCode !== 0) throw new Error(`grok models exited with ${exitCode}`);
   } catch {
-    throw new GrokError("Your Grok login expired and couldn't be renewed. Run `grok login` in a terminal.");
+    throw new GrokError("Couldn't renew your Grok login. Check your connection, or run `grok login` in a terminal.");
   }
 }
 
@@ -118,7 +128,10 @@ async function requestCreditUsage(signal: AbortSignal): Promise<CreditUsage> {
 
 function parseCreditUsage({ config }: BillingResponse): CreditUsage {
   const end = config?.currentPeriod?.end ?? config?.billingPeriodEnd;
-  if (!config || !end) throw new GrokError("Grok returned usage data in an unexpected format.");
+  const resetsAt = new Date(end ?? "");
+  if (!config || isNaN(resetsAt.getTime())) {
+    throw new GrokError("Grok returned usage data in an unexpected format.");
+  }
 
   const periodType = config.currentPeriod?.type?.replace("USAGE_PERIOD_TYPE_", "") ?? "";
   const onDemandCap = config.onDemandCap?.val ?? 0;
@@ -126,7 +139,7 @@ function parseCreditUsage({ config }: BillingResponse): CreditUsage {
     period: periodType ? periodType[0] + periodType.slice(1).toLowerCase() : "Current",
     // Grok leaves percentages out entirely until something has been used.
     usedPercent: config.creditUsagePercent ?? 0,
-    resetsAt: new Date(end),
+    resetsAt,
     products: (config.productUsage ?? []).map((entry) => ({
       name: entry.product.replace(/([a-z])([A-Z])/g, "$1 $2"),
       usedPercent: entry.usagePercent ?? 0,
@@ -135,96 +148,110 @@ function parseCreditUsage({ config }: BillingResponse): CreditUsage {
   };
 }
 
-async function listSessionDirs(): Promise<{ dir: string; id: string; cwd: string }[]> {
+type SessionDir = { dir: string; id: string; cwd: string };
+type SessionTurn = { key: string; endedAt: number; tokens: number; costUsd: number };
+
+async function readProjectCwd(dir: string) {
+  try {
+    const decoded = decodeURIComponent(basename(dir));
+    if (decoded.startsWith("/")) return decoded;
+  } catch {
+    // not an encoded path
+  }
+  // Paths too long for a folder name get a shortened one, with the real path stored inside.
+  return (await readFile(join(dir, ".cwd"), "utf8")).trimEnd();
+}
+
+async function listProjectSessions(dir: string): Promise<SessionDir[]> {
+  try {
+    const sessions = (await readdir(dir, { withFileTypes: true })).filter((entry) => entry.isDirectory());
+    if (sessions.length === 0) return [];
+    const cwd = await readProjectCwd(dir);
+    return sessions.map((session) => ({ dir: join(dir, session.name), id: session.name, cwd }));
+  } catch {
+    return []; // one unreadable project shouldn't hide the rest
+  }
+}
+
+async function listSessionDirs(): Promise<SessionDir[]> {
   if (!existsSync(SESSIONS_DIR)) return [];
   const projects = await readdir(SESSIONS_DIR, { withFileTypes: true });
   const nested = await Promise.all(
     projects
       .filter((project) => project.isDirectory())
-      .map(async (project) => {
-        const sessions = await readdir(join(SESSIONS_DIR, project.name), { withFileTypes: true });
-        return sessions
-          .filter((session) => session.isDirectory())
-          .map((session) => ({
-            dir: join(SESSIONS_DIR, project.name, session.name),
-            id: session.name,
-            cwd: decodeURIComponent(project.name),
-          }));
-      }),
+      .map((project) => listProjectSessions(join(SESSIONS_DIR, project.name))),
   );
   return nested.flat();
 }
 
-async function readSessionTitle(dir: string, cwd: string) {
+async function readSessionTitle(dir: string, cwd: string): Promise<string> {
   try {
     const summary = JSON.parse(await readFile(join(dir, "summary.json"), "utf8"));
-    if (summary.session_summary) return summary.session_summary as string;
+    // `/rename` writes generated_title, so it wins over the summary.
+    const title = summary.generated_title?.trim() || summary.session_summary?.trim();
+    if (title) return title;
   } catch {
     // fall through to the folder name
   }
   return basename(cwd);
 }
 
+async function readSession({ dir, id, cwd }: SessionDir, since: number) {
+  try {
+    const usagePath = join(dir, "usage.json");
+    const modified = (await stat(usagePath)).mtimeMs;
+    if (modified < since) return undefined;
+
+    const usage: SessionUsage = JSON.parse(await readFile(usagePath, "utf8"));
+    const turns = (usage.turns ?? []).map((turn): SessionTurn => ({
+      key: `${turn.endedAt}:${turn.totalTokens}`,
+      endedAt: Date.parse(turn.endedAt ?? ""),
+      tokens: turn.totalTokens ?? 0,
+      costUsd: (turn.costUsdTicks ?? 0) / USD_TICKS_PER_DOLLAR,
+    }));
+    const session: Omit<BuildSession, "title"> = {
+      id,
+      cwd,
+      lastActive: new Date(Date.parse(usage.updatedAt ?? "") || modified),
+      tokens: usage.session?.totalTokens ?? 0,
+      costUsd: (usage.session?.costUsdTicks ?? 0) / USD_TICKS_PER_DOLLAR,
+    };
+    return { dir, session, turns };
+  } catch {
+    return undefined; // missing, malformed, or mid-write by the CLI; the next refresh retries it
+  }
+}
+
 export async function readBuildActivity(): Promise<BuildActivity> {
   const startOfToday = new Date().setHours(0, 0, 0, 0);
   const weekAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
-  const today: BuildTotals = { tokens: 0, costUsd: 0, sessions: 0 };
-  const week: BuildTotals = { tokens: 0, costUsd: 0, sessions: 0 };
-  const sessions: { dir: string; session: Omit<BuildSession, "title"> }[] = [];
+  const dirs = await listSessionDirs();
+  const sessions = (await Promise.all(dirs.map((dir) => readSession(dir, weekAgo)))).filter(
+    (session) => session !== undefined,
+  );
 
-  for (const { dir, id, cwd } of await listSessionDirs()) {
-    const usagePath = join(dir, "usage.json");
-    const modified = await stat(usagePath).then(
-      (info) => info.mtimeMs,
-      () => 0,
-    );
-    if (modified < weekAgo) continue;
-
-    let usage: SessionUsage;
-    try {
-      usage = JSON.parse(await readFile(usagePath, "utf8"));
-    } catch {
-      continue; // the CLI may be mid-write on an active session; it'll parse on the next refresh
-    }
-
-    let activeToday = false;
-    let activeThisWeek = false;
-    for (const turn of usage.turns ?? []) {
-      const endedAt = Date.parse(turn.endedAt ?? "");
-      const tokens = turn.totalTokens ?? 0;
-      const costUsd = (turn.costUsdTicks ?? 0) / USD_TICKS_PER_DOLLAR;
-      if (endedAt >= weekAgo) {
-        week.tokens += tokens;
-        week.costUsd += costUsd;
-        activeThisWeek = true;
-      }
-      if (endedAt >= startOfToday) {
-        today.tokens += tokens;
-        today.costUsd += costUsd;
-        activeToday = true;
+  const totalsSince = (start: number): BuildTotals => {
+    const totals: BuildTotals = { tokens: 0, costUsd: 0, sessions: 0 };
+    const counted = new Set<string>(); // forks copy their parent's turns
+    for (const { turns } of sessions) {
+      const active = turns.filter((turn) => turn.endedAt >= start);
+      if (active.length > 0) totals.sessions += 1;
+      for (const turn of active) {
+        if (counted.has(turn.key)) continue;
+        counted.add(turn.key);
+        totals.tokens += turn.tokens;
+        totals.costUsd += turn.costUsd;
       }
     }
-    if (activeThisWeek) week.sessions += 1;
-    if (activeToday) today.sessions += 1;
-
-    sessions.push({
-      dir,
-      session: {
-        id,
-        cwd,
-        lastActive: new Date(usage.updatedAt ?? modified),
-        tokens: usage.session?.totalTokens ?? 0,
-        costUsd: (usage.session?.costUsdTicks ?? 0) / USD_TICKS_PER_DOLLAR,
-      },
-    });
-  }
+    return totals;
+  };
 
   const recent = sessions
     .sort((a, b) => b.session.lastActive.getTime() - a.session.lastActive.getTime())
     .slice(0, RECENT_SESSION_COUNT);
   return {
-    today,
-    week,
+    today: totalsSince(startOfToday),
+    week: totalsSince(weekAgo),
     recent: await Promise.all(
       recent.map(async ({ dir, session }) => ({ ...session, title: await readSessionTitle(dir, session.cwd) })),
     ),

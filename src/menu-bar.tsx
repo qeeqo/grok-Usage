@@ -10,14 +10,31 @@ export default function Command() {
   const usage = credits.data;
   const today = activity.data?.today;
 
+  let icon: MenuBarExtra.Props["icon"] = Icon.BarChart;
+  let tooltip = "Loading Grok usage";
+  if (credits.error) {
+    icon = Icon.Warning;
+    tooltip = usage ? "Couldn't refresh Grok usage" : "Grok usage unavailable";
+  } else if (usage) {
+    icon = progressIcon(usage.usedPercent);
+    tooltip = `Grok ${usage.period.toLowerCase()} credits`;
+  }
+
   return (
     <MenuBarExtra
       isLoading={credits.isLoading || activity.isLoading}
-      icon={usage ? progressIcon(usage.usedPercent) : Icon.Warning}
+      icon={icon}
       title={usage ? formatPercent(usage.usedPercent) : undefined}
-      tooltip={usage ? `Grok ${usage.period.toLowerCase()} credits` : "Grok usage unavailable"}
+      tooltip={tooltip}
     >
-      {usage ? (
+      {credits.error && (
+        <MenuBarExtra.Item
+          icon={Icon.Warning}
+          title={usage ? "Couldn't Refresh" : "Couldn't Load Grok Usage"}
+          subtitle={credits.error.message}
+        />
+      )}
+      {usage && (
         <MenuBarExtra.Section title={`${usage.period} Credits · Resets in ${formatTimeUntil(usage.resetsAt)}`}>
           {usage.products.map((product) => (
             <MenuBarExtra.Item
@@ -37,8 +54,6 @@ export default function Command() {
             />
           )}
         </MenuBarExtra.Section>
-      ) : (
-        credits.error && <MenuBarExtra.Item title="Couldn't Load Grok Usage" subtitle={credits.error.message} />
       )}
 
       {today && (

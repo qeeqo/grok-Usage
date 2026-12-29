@@ -37,7 +37,15 @@ export default function Command() {
 
   return (
     <List isLoading={credits.isLoading || activity.isLoading} searchBarPlaceholder="Search usage and sessions">
-      {usage ? (
+      {credits.error && (
+        <List.Item
+          icon={{ source: Icon.Warning, tintColor: Color.Orange }}
+          title={usage ? "Couldn't Refresh" : "Couldn't Load Grok Usage"}
+          subtitle={credits.error.message}
+          actions={actions}
+        />
+      )}
+      {usage && (
         <List.Section title={`${usage.period} Credits`} subtitle={`Resets in ${formatTimeUntil(usage.resetsAt)}`}>
           <List.Item
             icon={progressIcon(usage.usedPercent)}
@@ -64,17 +72,6 @@ export default function Command() {
             />
           )}
         </List.Section>
-      ) : (
-        credits.error && (
-          <List.Section title="Credits">
-            <List.Item
-              icon={{ source: Icon.Warning, tintColor: Color.Orange }}
-              title="Couldn't Load Grok Usage"
-              subtitle={credits.error.message}
-              actions={actions}
-            />
-          </List.Section>
-        )
       )}
 
       {activity.data && (
